@@ -21,6 +21,23 @@ const (
 	IPv6Prefix Family = "ipv6-pd"
 )
 
+// MaxPoolOptions bounds the DNS and route entries a pool may publish so the
+// resulting wire replies stay well inside the datagram option limit.
+const MaxPoolOptions = 64
+
+// Route is a single routing option: traffic for Prefix is forwarded via Via.
+type Route struct {
+	Prefix string `json:"prefix"`
+	Via    string `json:"via"`
+}
+
+// Options is the pool's published network configuration. A nil *Options on a
+// pool means options are not enabled and replies carry none.
+type Options struct {
+	DNSServers []string `json:"dns_servers,omitempty"`
+	Routes     []Route  `json:"routes,omitempty"`
+}
+
 type PoolConfig struct {
 	ID            string            `json:"id"`
 	Family        Family            `json:"family"`
@@ -35,6 +52,7 @@ type PoolConfig struct {
 	MaximumLease  int64             `json:"maximum_lease_seconds"`
 	Reservations  map[string]string `json:"reservations,omitempty"`
 	Excluded      []string          `json:"excluded,omitempty"`
+	Options       *Options          `json:"options,omitempty"`
 }
 
 type Config struct {
@@ -68,6 +86,7 @@ type Pool struct {
 	MaximumLease  int64
 	Reservations  map[string]string
 	Excluded      map[string]struct{}
+	Options       *Options
 }
 
 func compilePool(c PoolConfig) (*Pool, error) {
@@ -136,7 +155,81 @@ func compilePool(c PoolConfig) (*Pool, error) {
 		}
 		p.Excluded[canonical] = struct{}{}
 	}
+	options, err := p.compileOptions(c.Options)
+	if err != nil {
+		return nil, err
+	}
+	p.Options = options
 	return p, nil
+}
+
+// checkAddressFamily requires option addresses to match the pool family so an
+// ipv4 pool never publishes ipv6 name servers or next hops and vice versa.
+func (p *Pool) checkAddressFamily(addr netip.Addr, what string) error {
+	if p.Family == IPv4 {
+		if !addr.Is4() {
+			return fmt.Errorf("pools: pool %s %s %s is not an ipv4 address", p.ID, what, addr)
+		}
+		return nil
+	}
+	if !addr.Is6() || addr.Is4In6() {
+		return fmt.Errorf("pools: pool %s %s %s is not an ipv6 address", p.ID, what, addr)
+	}
+	return nil
+}
+
+// compileOptions validates and canonicalizes a configured option set. An
+// absent or empty set compiles to nil, meaning the pool publishes no options.
+func (p *Pool) compileOptions(raw *Options) (*Options, error) {
+	if raw == nil || len(raw.DNSServers) == 0 && len(raw.Routes) == 0 {
+		return nil, nil
+	}
+	if len(raw.DNSServers)+len(raw.Routes) > MaxPoolOptions {
+		return nil, fmt.Errorf("pools: pool %s declares %d options, maximum is %d", p.ID, len(raw.DNSServers)+len(raw.Routes), MaxPoolOptions)
+	}
+	out := &Options{}
+	seenDNS := map[string]struct{}{}
+	for _, server := range raw.DNSServers {
+		addr, err := netip.ParseAddr(strings.TrimSpace(server))
+		if err != nil {
+			return nil, fmt.Errorf("pools: pool %s dns server: %w", p.ID, err)
+		}
+		if err := p.checkAddressFamily(addr, "dns server"); err != nil {
+			return nil, err
+		}
+		canonical := addr.String()
+		if _, dup := seenDNS[canonical]; dup {
+			return nil, fmt.Errorf("pools: pool %s repeats dns server %s", p.ID, canonical)
+		}
+		seenDNS[canonical] = struct{}{}
+		out.DNSServers = append(out.DNSServers, canonical)
+	}
+	seenRoute := map[string]struct{}{}
+	for _, route := range raw.Routes {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(route.Prefix))
+		if err != nil {
+			return nil, fmt.Errorf("pools: pool %s route prefix: %w", p.ID, err)
+		}
+		prefix = prefix.Masked()
+		if err := p.checkAddressFamily(prefix.Addr(), "route prefix"); err != nil {
+			return nil, err
+		}
+		via, err := netip.ParseAddr(strings.TrimSpace(route.Via))
+		if err != nil {
+			return nil, fmt.Errorf("pools: pool %s route next hop: %w", p.ID, err)
+		}
+		if err := p.checkAddressFamily(via, "route next hop"); err != nil {
+			return nil, err
+		}
+		canonical := Route{Prefix: prefix.String(), Via: via.String()}
+		key := canonical.Prefix + ">" + canonical.Via
+		if _, dup := seenRoute[key]; dup {
+			return nil, fmt.Errorf("pools: pool %s repeats route %s via %s", p.ID, canonical.Prefix, canonical.Via)
+		}
+		seenRoute[key] = struct{}{}
+		out.Routes = append(out.Routes, canonical)
+	}
+	return out, nil
 }
 
 func (p *Pool) canonicalResource(resource string) (string, error) {
@@ -241,6 +334,45 @@ func (m *Manager) Pool(id string) (*Pool, bool) {
 	defer m.mu.RUnlock()
 	p, ok := m.pools[id]
 	return p, ok
+}
+
+// PublishOptions applies an operator's newly published option sets and
+// advances the manager generation. Pools are swapped copy-on-write, so a
+// selection already in flight keeps the option set it started with. The whole
+// update is validated before anything is applied, and an empty set disables
+// options for that pool.
+func (m *Manager) PublishOptions(generation uint64, updates map[string]Options) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if generation <= m.generation {
+		return fmt.Errorf("pools: generation %d does not advance current generation %d", generation, m.generation)
+	}
+	compiled := make(map[string]*Options, len(updates))
+	for poolID, raw := range updates {
+		p, ok := m.pools[poolID]
+		if !ok {
+			return fmt.Errorf("pools: unknown pool %s", poolID)
+		}
+		set := raw
+		options, err := p.compileOptions(&set)
+		if err != nil {
+			return err
+		}
+		compiled[poolID] = options
+	}
+	for poolID, options := range compiled {
+		p := m.pools[poolID]
+		next := *p
+		next.Options = options
+		m.pools[poolID] = &next
+		for i, existing := range m.ordered {
+			if existing.ID == poolID {
+				m.ordered[i] = &next
+			}
+		}
+	}
+	m.generation = generation
+	return nil
 }
 
 func (m *Manager) Pools() []*Pool {

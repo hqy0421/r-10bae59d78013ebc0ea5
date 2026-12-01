@@ -127,3 +127,96 @@ func TestTopologyFindsAmbiguousPools(t *testing.T) {
 		t.Fatal("expected ambiguity")
 	}
 }
+
+func TestOptionsCompileAndCanonicalize(t *testing.T) {
+	cfg := configForTest()
+	cfg.Pools[0].Options = &Options{DNSServers: []string{"10.0.0.2", "10.0.0.3"}, Routes: []Route{{Prefix: "10.9.0.1/24", Via: "10.0.0.1"}}}
+	m, err := NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := m.Pool("default")
+	if p.Options == nil || len(p.Options.DNSServers) != 2 {
+		t.Fatalf("options=%#v", p.Options)
+	}
+	if p.Options.Routes[0].Prefix != "10.9.0.0/24" {
+		t.Fatalf("route prefix not masked: %#v", p.Options.Routes[0])
+	}
+	v6 := configForTest()
+	v6.Pools[2].Options = &Options{DNSServers: []string{"2001:db8::53"}, Routes: []Route{{Prefix: "::/0", Via: "2001:db8::1"}}}
+	if _, err := NewManager(v6); err != nil {
+		t.Fatalf("ipv6 options rejected: %v", err)
+	}
+}
+
+func TestOptionsRejected(t *testing.T) {
+	cases := map[string]Options{
+		"bad dns":        {DNSServers: []string{"not-an-ip"}},
+		"ipv6 dns in v4": {DNSServers: []string{"2001:db8::53"}},
+		"duplicate dns":  {DNSServers: []string{"10.0.0.2", "10.0.0.2"}},
+		"bad prefix":     {Routes: []Route{{Prefix: "junk", Via: "10.0.0.1"}}},
+		"bad next hop":   {Routes: []Route{{Prefix: "10.0.0.0/8", Via: "junk"}}},
+		"ipv6 prefix":    {Routes: []Route{{Prefix: "2001:db8::/32", Via: "10.0.0.1"}}},
+		"ipv6 next hop":  {Routes: []Route{{Prefix: "10.0.0.0/8", Via: "2001:db8::1"}}},
+		"duplicate route": {DNSServers: []string{"10.0.0.2"}, Routes: []Route{
+			{Prefix: "10.0.0.0/8", Via: "10.0.0.1"},
+			{Prefix: "10.0.0.0/8", Via: "10.0.0.1"},
+		}},
+	}
+	for name, options := range cases {
+		cfg := configForTest()
+		set := options
+		cfg.Pools[0].Options = &set
+		if _, err := NewManager(cfg); err == nil {
+			t.Fatalf("%s: expected rejection", name)
+		}
+	}
+	v6 := configForTest()
+	v6.Pools[2].Options = &Options{DNSServers: []string{"10.0.0.2"}}
+	if _, err := NewManager(v6); err == nil {
+		t.Fatal("ipv4 dns accepted on ipv6 pool")
+	}
+}
+
+func TestPublishOptions(t *testing.T) {
+	m, err := NewManager(configForTest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := m.Pool("default")
+	if before.Options != nil {
+		t.Fatalf("unexpected options: %#v", before.Options)
+	}
+	if err := m.PublishOptions(2, map[string]Options{"default": {DNSServers: []string{"10.0.0.2"}}}); err == nil {
+		t.Fatal("expected non-advancing generation error")
+	}
+	if err := m.PublishOptions(3, map[string]Options{"missing": {DNSServers: []string{"10.0.0.2"}}}); err == nil {
+		t.Fatal("expected unknown pool error")
+	}
+	if err := m.PublishOptions(3, map[string]Options{"default": {DNSServers: []string{"10.0.0.2"}, Routes: []Route{{Prefix: "0.0.0.0/0", Via: "10.0.0.1"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if m.Generation() != 3 {
+		t.Fatalf("generation=%d", m.Generation())
+	}
+	after, _ := m.Pool("default")
+	if after.Options == nil || len(after.Options.DNSServers) != 1 || len(after.Options.Routes) != 1 {
+		t.Fatalf("options=%#v", after.Options)
+	}
+	if before.Options != nil {
+		t.Fatal("publish mutated a pool snapshot taken before it")
+	}
+	if err := m.PublishOptions(4, map[string]Options{"default": {DNSServers: []string{"junk"}}}); err == nil {
+		t.Fatal("expected invalid options error")
+	}
+	if m.Generation() != 3 {
+		t.Fatalf("failed publish moved generation to %d", m.Generation())
+	}
+	if err := m.PublishOptions(4, map[string]Options{"default": {}}); err != nil {
+		t.Fatal(err)
+	}
+	cleared, _ := m.Pool("default")
+	if cleared.Options != nil {
+		t.Fatalf("empty publish did not disable options: %#v", cleared.Options)
+	}
+}

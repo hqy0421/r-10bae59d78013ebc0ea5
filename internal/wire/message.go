@@ -116,27 +116,36 @@ type RelayHop struct {
 	RemoteID    string     `json:"remote_id"`
 }
 
+// Route is a single routing option: traffic for Prefix is forwarded via Via.
+type Route struct {
+	Prefix string `json:"prefix"`
+	Via    string `json:"via"`
+}
+
 func (h RelayHop) CanonicalKey() string {
 	return strings.Join([]string{h.LinkAddress.String(), h.PeerAddress.String(), strings.TrimSpace(h.CircuitID), strings.TrimSpace(h.RemoteID)}, "|")
 }
 
 type Message struct {
-	Type          MessageType       `json:"type"`
-	Family        Family            `json:"family"`
-	TransactionID uint32            `json:"transaction_id"`
-	ClientID      string            `json:"client_id,omitempty"`
-	BindingID     string            `json:"binding_id,omitempty"`
-	ServerID      string            `json:"server_id,omitempty"`
-	Requested     string            `json:"requested,omitempty"`
-	Assigned      string            `json:"assigned,omitempty"`
-	PoolID        string            `json:"pool_id,omitempty"`
-	OfferToken    string            `json:"offer_token,omitempty"`
-	LeaseSeconds  uint32            `json:"lease_seconds,omitempty"`
-	T1Seconds     uint32            `json:"t1_seconds,omitempty"`
-	T2Seconds     uint32            `json:"t2_seconds,omitempty"`
-	Relay         []RelayHop        `json:"relay,omitempty"`
-	Error         string            `json:"error,omitempty"`
-	Unknown       map[uint16][]byte `json:"-"`
+	Type           MessageType       `json:"type"`
+	Family         Family            `json:"family"`
+	TransactionID  uint32            `json:"transaction_id"`
+	ClientID       string            `json:"client_id,omitempty"`
+	BindingID      string            `json:"binding_id,omitempty"`
+	ServerID       string            `json:"server_id,omitempty"`
+	Requested      string            `json:"requested,omitempty"`
+	Assigned       string            `json:"assigned,omitempty"`
+	PoolID         string            `json:"pool_id,omitempty"`
+	OfferToken     string            `json:"offer_token,omitempty"`
+	LeaseSeconds   uint32            `json:"lease_seconds,omitempty"`
+	T1Seconds      uint32            `json:"t1_seconds,omitempty"`
+	T2Seconds      uint32            `json:"t2_seconds,omitempty"`
+	Relay          []RelayHop        `json:"relay,omitempty"`
+	DNSServers     []string          `json:"dns_servers,omitempty"`
+	Routes         []Route           `json:"routes,omitempty"`
+	PoolGeneration uint64            `json:"pool_generation,omitempty"`
+	Error          string            `json:"error,omitempty"`
+	Unknown        map[uint16][]byte `json:"-"`
 }
 
 const (
@@ -152,6 +161,9 @@ const (
 	optT2Seconds
 	optRelayHop
 	optError
+	optDNSServer
+	optRoute
+	optPoolGeneration
 )
 
 func CanonicalIdentity(clientID, bindingID string, family Family) (string, error) {
@@ -258,6 +270,50 @@ func decodeRelay(data []byte) (RelayHop, error) {
 	return RelayHop{LinkAddress: link, PeerAddress: peer, CircuitID: parts[2], RemoteID: parts[3]}, nil
 }
 
+func encodeRoute(r Route) ([]byte, error) {
+	if _, err := netip.ParsePrefix(r.Prefix); err != nil {
+		return nil, fmt.Errorf("wire: invalid route prefix: %w", err)
+	}
+	if _, err := netip.ParseAddr(r.Via); err != nil {
+		return nil, fmt.Errorf("wire: invalid route next hop: %w", err)
+	}
+	var out bytes.Buffer
+	for _, value := range []string{r.Prefix, r.Via} {
+		if len(value) > 65535 {
+			return nil, errors.New("wire: route component too large")
+		}
+		_ = binary.Write(&out, binary.BigEndian, uint16(len(value)))
+		_, _ = out.WriteString(value)
+	}
+	return out.Bytes(), nil
+}
+
+func decodeRoute(data []byte) (Route, error) {
+	r := bytes.NewReader(data)
+	parts := make([]string, 2)
+	for i := range parts {
+		var n uint16
+		if err := binary.Read(r, binary.BigEndian, &n); err != nil {
+			return Route{}, errors.New("wire: truncated route component length")
+		}
+		b := make([]byte, int(n))
+		if _, err := io.ReadFull(r, b); err != nil {
+			return Route{}, errors.New("wire: truncated route component")
+		}
+		parts[i] = string(b)
+	}
+	if r.Len() != 0 {
+		return Route{}, errors.New("wire: trailing route bytes")
+	}
+	if _, err := netip.ParsePrefix(parts[0]); err != nil {
+		return Route{}, fmt.Errorf("wire: invalid route prefix: %w", err)
+	}
+	if _, err := netip.ParseAddr(parts[1]); err != nil {
+		return Route{}, fmt.Errorf("wire: invalid route next hop: %w", err)
+	}
+	return Route{Prefix: parts[0], Via: parts[1]}, nil
+}
+
 func (m Message) MarshalBinary() ([]byte, error) {
 	if err := m.ValidateRequest(); err != nil && m.Type != Offer && m.Type != Ack && m.Type != Nak {
 		return nil, err
@@ -294,9 +350,33 @@ func (m Message) MarshalBinary() ([]byte, error) {
 			return nil, err
 		}
 	}
+	for _, server := range m.DNSServers {
+		if _, err := netip.ParseAddr(server); err != nil {
+			return nil, fmt.Errorf("wire: invalid dns server: %w", err)
+		}
+		if err := appendOption(&body, optDNSServer, []byte(server)); err != nil {
+			return nil, err
+		}
+	}
+	for _, route := range m.Routes {
+		value, err := encodeRoute(route)
+		if err != nil {
+			return nil, err
+		}
+		if err := appendOption(&body, optRoute, value); err != nil {
+			return nil, err
+		}
+	}
+	if m.PoolGeneration != 0 {
+		b := make([]byte, 8)
+		binary.BigEndian.PutUint64(b, m.PoolGeneration)
+		if err := appendOption(&body, optPoolGeneration, b); err != nil {
+			return nil, err
+		}
+	}
 	unknownCodes := make([]int, 0, len(m.Unknown))
 	for code := range m.Unknown {
-		if code > optError {
+		if code > optPoolGeneration {
 			unknownCodes = append(unknownCodes, int(code))
 		}
 	}
@@ -399,6 +479,23 @@ func Unmarshal(data []byte) (Message, error) {
 				return Message{}, err
 			}
 			m.Relay = append(m.Relay, hop)
+		case optDNSServer:
+			server := string(value)
+			if _, err := netip.ParseAddr(server); err != nil {
+				return Message{}, fmt.Errorf("wire: invalid dns server: %w", err)
+			}
+			m.DNSServers = append(m.DNSServers, server)
+		case optRoute:
+			route, err := decodeRoute(value)
+			if err != nil {
+				return Message{}, err
+			}
+			m.Routes = append(m.Routes, route)
+		case optPoolGeneration:
+			if len(value) != 8 {
+				return Message{}, errors.New("wire: option pool generation must be eight bytes")
+			}
+			m.PoolGeneration = binary.BigEndian.Uint64(value)
 		case optError:
 			m.Error = string(value)
 		default:

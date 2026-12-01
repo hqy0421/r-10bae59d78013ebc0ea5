@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -31,6 +33,58 @@ type RelayBinding struct {
 	ChainHash string `json:"chain_hash,omitempty"`
 }
 
+// Route is a single routing option confirmed with the lease.
+type Route struct {
+	Prefix string `json:"prefix"`
+	Via    string `json:"via"`
+}
+
+// Options is the DNS and route set confirmed with the lease. It is captured
+// when the offer is built and only changes when a renewal explicitly moves
+// the lease to a newer pool generation.
+type Options struct {
+	DNSServers []string `json:"dns_servers,omitempty"`
+	Routes     []Route  `json:"routes,omitempty"`
+}
+
+func (o Options) Validate() error {
+	for _, server := range o.DNSServers {
+		if _, err := netip.ParseAddr(server); err != nil {
+			return fmt.Errorf("leases: dns server %q: %w", server, err)
+		}
+	}
+	for _, route := range o.Routes {
+		if _, err := netip.ParsePrefix(route.Prefix); err != nil {
+			return fmt.Errorf("leases: route prefix %q: %w", route.Prefix, err)
+		}
+		if _, err := netip.ParseAddr(route.Via); err != nil {
+			return fmt.Errorf("leases: route next hop %q: %w", route.Via, err)
+		}
+	}
+	return nil
+}
+
+// Equal compares two option sets, treating an absent set and an empty set as
+// equally optionless.
+func (o *Options) Equal(other *Options) bool {
+	var aDNS, bDNS []string
+	var aRoutes, bRoutes []Route
+	if o != nil {
+		aDNS, aRoutes = o.DNSServers, o.Routes
+	}
+	if other != nil {
+		bDNS, bRoutes = other.DNSServers, other.Routes
+	}
+	return slices.Equal(aDNS, bDNS) && slices.Equal(aRoutes, bRoutes)
+}
+
+// OptionsUpdate carries a newly published option set into a renewal. The new
+// options and the extended lease take effect in the same generation.
+type OptionsUpdate struct {
+	Options        *Options
+	PoolGeneration uint64
+}
+
 type Lease struct {
 	ID             string       `json:"id"`
 	Generation     uint64       `json:"generation"`
@@ -50,6 +104,7 @@ type Lease struct {
 	ExpiresAt      time.Time    `json:"expires_at,omitempty"`
 	UpdatedAt      time.Time    `json:"updated_at"`
 	Relay          RelayBinding `json:"relay,omitempty"`
+	Options        *Options     `json:"options,omitempty"`
 	PreviousID     string       `json:"previous_id,omitempty"`
 	Reason         string       `json:"reason,omitempty"`
 }
@@ -88,6 +143,11 @@ func (l Lease) Validate() error {
 	case Released, Expired, Declined:
 	default:
 		return fmt.Errorf("leases: unknown state %q", l.State)
+	}
+	if l.Options != nil {
+		if err := l.Options.Validate(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -268,7 +328,10 @@ func Activate(offer Lease, token string, transaction uint32, now time.Time, leas
 	return next, next.Validate()
 }
 
-func RenewLease(current Lease, now time.Time, lease time.Duration, reason string) (Lease, error) {
+// RenewLease extends an active lease. A nil update keeps the confirmed option
+// set; a non-nil update swaps in newly published options and the pool
+// generation they belong to, so both take effect in the same generation.
+func RenewLease(current Lease, now time.Time, lease time.Duration, reason string, update *OptionsUpdate) (Lease, error) {
 	if current.State != Active {
 		return Lease{}, fmt.Errorf("leases: %s is not active", current.ID)
 	}
@@ -288,6 +351,10 @@ func RenewLease(current Lease, now time.Time, lease time.Duration, reason string
 	next.ExpiresAt = now.Add(lease)
 	next.UpdatedAt = now
 	next.Reason = reason
+	if update != nil {
+		next.Options = update.Options
+		next.PoolGeneration = update.PoolGeneration
+	}
 	return next, next.Validate()
 }
 

@@ -132,6 +132,33 @@ func (s *Service) appendLease(l leases.Lease) error {
 	return s.log.Append(journal.Event{Kind: journal.LeaseApplied, At: s.clock.Now(), Lease: &l})
 }
 
+// leaseOptions snapshots a pool's published option set into the lease-owned
+// representation. A pool without options yields nil so the lease and its
+// replies stay optionless.
+func leaseOptions(po *pools.Options) *leases.Options {
+	if po == nil || len(po.DNSServers) == 0 && len(po.Routes) == 0 {
+		return nil
+	}
+	out := &leases.Options{DNSServers: append([]string(nil), po.DNSServers...)}
+	for _, route := range po.Routes {
+		out.Routes = append(out.Routes, leases.Route{Prefix: route.Prefix, Via: route.Via})
+	}
+	return out
+}
+
+// PublishPoolOptions applies an operator's newly published option sets and
+// advances the pool generation. Offers built after the publish carry the new
+// sets; already confirmed leases keep theirs until a renewal moves them.
+func (s *Service) PublishPoolOptions(generation uint64, updates map[string]pools.Options) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.pools.PublishOptions(generation, updates); err != nil {
+		return err
+	}
+	s.writeAudit(Audit{Type: "PUBLISH", Outcome: "options", Detail: fmt.Sprintf("generation=%d pools=%d", generation, len(updates))})
+	return nil
+}
+
 func relaySource(addr net.Addr) netip.Addr {
 	if u, ok := addr.(*net.UDPAddr); ok {
 		if a, ok := netip.AddrFromSlice(u.IP); ok {
@@ -192,6 +219,7 @@ func (s *Service) discover(m wire.Message, identity string, source netip.Addr, n
 	if err != nil {
 		return wire.Message{}, err
 	}
+	offer.Options = leaseOptions(selection.Pool.Options)
 	if err := s.appendLease(offer); err != nil {
 		return s.nak(m, fmt.Errorf("durable offer failed: %w", err)), nil
 	}
@@ -264,7 +292,16 @@ func (s *Service) renew(m wire.Message, identity string, intent renew.Intent, no
 		return wire.Message{}, fmt.Errorf("server: lease references missing pool %s", current.PoolID)
 	}
 	duration := time.Duration(p.ClampLease(int64(m.LeaseSeconds))) * time.Second
-	next, err := leases.RenewLease(current, now, duration, string(intent))
+	// A renewal that names a newer pool generation moves the lease to the
+	// pool's current option set; anything else keeps the confirmed set.
+	var update *leases.OptionsUpdate
+	if m.PoolGeneration != 0 && m.PoolGeneration != current.PoolGeneration {
+		if m.PoolGeneration != s.pools.Generation() {
+			return s.nak(m, fmt.Errorf("pool generation %d is not available, current is %d", m.PoolGeneration, s.pools.Generation())), nil
+		}
+		update = &leases.OptionsUpdate{Options: leaseOptions(p.Options), PoolGeneration: m.PoolGeneration}
+	}
+	next, err := leases.RenewLease(current, now, duration, string(intent), update)
 	if err != nil {
 		return s.nak(m, err), nil
 	}
@@ -325,6 +362,13 @@ func (s *Service) fillReply(r *wire.Message, l leases.Lease, now time.Time) {
 	r.Assigned = l.Resource
 	r.PoolID = l.PoolID
 	r.OfferToken = l.OfferToken
+	r.PoolGeneration = l.PoolGeneration
+	if l.Options != nil {
+		r.DNSServers = append([]string(nil), l.Options.DNSServers...)
+		for _, route := range l.Options.Routes {
+			r.Routes = append(r.Routes, wire.Route{Prefix: route.Prefix, Via: route.Via})
+		}
+	}
 	if l.ExpiresAt.After(now) {
 		r.LeaseSeconds = uint32(l.ExpiresAt.Sub(now) / time.Second)
 	}

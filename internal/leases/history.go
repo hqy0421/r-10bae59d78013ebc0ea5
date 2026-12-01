@@ -58,6 +58,9 @@ func AuditHistory(events []Transition) (HistoryReport, error) {
 			if l.State == Active && prior.Relay.Link != "" && l.Relay.Link != prior.Relay.Link {
 				report.Issues = append(report.Issues, HistoryIssue{Sequence: event.Sequence, LeaseID: l.ID, Kind: "relay-drift", Detail: "active generation changed persisted relay link"})
 			}
+			if !prior.Options.Equal(l.Options) && l.PoolGeneration == prior.PoolGeneration {
+				report.Issues = append(report.Issues, HistoryIssue{Sequence: event.Sequence, LeaseID: l.ID, Kind: "options-drift", Detail: "options changed without a pool generation move"})
+			}
 		}
 		if err := store.Apply(l); err != nil {
 			report.Issues = append(report.Issues, HistoryIssue{Sequence: event.Sequence, LeaseID: l.ID, Kind: "apply-conflict", Detail: err.Error()})

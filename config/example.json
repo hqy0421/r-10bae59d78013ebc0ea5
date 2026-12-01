@@ -19,7 +19,14 @@
         "reservations": {
           "4:02:00:00:00:00:99:eth0": "10.44.0.99"
         },
-        "excluded": ["10.44.0.100"]
+        "excluded": ["10.44.0.100"],
+        "options": {
+          "dns_servers": ["10.44.0.2", "10.44.0.3"],
+          "routes": [
+            {"prefix": "0.0.0.0/0", "via": "10.44.0.1"},
+            {"prefix": "192.0.2.0/24", "via": "10.44.0.254"}
+          ]
+        }
       },
       {
         "id": "rack-seven-v4",
@@ -39,7 +46,13 @@
         "delegated_bits": 56,
         "default_lease_seconds": 7200,
         "minimum_lease_seconds": 300,
-        "maximum_lease_seconds": 172800
+        "maximum_lease_seconds": 172800,
+        "options": {
+          "dns_servers": ["2001:db8:4400::53"],
+          "routes": [
+            {"prefix": "::/0", "via": "2001:db8:4400::1"}
+          ]
+        }
       }
     ]
   }

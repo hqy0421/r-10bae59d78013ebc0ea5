@@ -7,6 +7,8 @@ LeaseCanvas is a loopback-safe DHCP-style lease laboratory written in Go. It all
 - `(client-id, binding-id, family)` is the lease identity.
 - A resource is unique within its pool while an offer or active lease occupies it.
 - Relay affinity, pool generation, T1, T2, and expiry are persisted with the lease.
+- Offers and acknowledgements carry the pool's DNS servers and routes. Confirmation replays the exact option set captured at offer time, even if the operator publishes newer pool options before the request arrives; offers built after the publish use the new set.
+- A renewal keeps the confirmed option set unless it names a newer pool generation, which applies the new options and the extended lease in the same generation. Confirmed options are journaled and survive restart; pools without options and clients that never ask for a generation move are unaffected.
 - A reply is emitted only after the corresponding journal frame has been synced.
 - A truncated final frame is removed on reopen; corruption before the tail stops recovery.
 
@@ -33,6 +35,8 @@ go run ./cmd/leasecanvas state -config config/example.json
 
 The first response contains `assigned` and `offer_token`. Send both back with `-type request -requested ... -offer-token ...` and the same `-xid`. A relayed experiment adds a repeatable `-relay '10.55.7.1,,rack-7,relay-a'` flag.
 
+Pools may publish `options` (see `config/example.json`): `dns_servers` plus `routes` as `prefix`/`via` pairs, validated against the pool family. Offers and acknowledgements then carry `dns_servers`, `routes`, and the `pool_generation` they belong to. After the operator publishes a new option set, a renewal moves the lease onto it by naming the new generation: `-type renew -pool-generation 4`. Omitting the flag keeps the previously confirmed set.
+
 ## Legacy inventory
 
 `fixtures/legacy-v1.jsonl` is a genuine v1 line-oriented sample containing direct IPv4, relayed IPv4, and IPv6-PD leases. Migration preserves each absolute acquisition time and derives T1/T2/expiry from the stored offsets:
@@ -46,12 +50,12 @@ The destination must not already exist, which prevents an accidental second migr
 
 ## Production packages
 
-- `internal/wire`: bounded binary codec, identities, relay hops, CRC.
-- `internal/pools`: IPv4 ranges, IPv6 prefix delegation, reservations, exclusions, ownership.
+- `internal/wire`: bounded binary codec, identities, relay hops, option sets, CRC.
+- `internal/pools`: IPv4 ranges, IPv6 prefix delegation, reservations, exclusions, DNS/route option sets, ownership.
 - `internal/relay`: hop validation, longest-prefix and circuit-aware pool selection.
-- `internal/leases`: lease generations, uniqueness indexes, offers and terminal transitions.
+- `internal/leases`: lease generations, uniqueness indexes, offers, confirmed option snapshots, and terminal transitions.
 - `internal/renew`: T1/T2/rebind decisions and absolute-expiry selection.
 - `internal/journal`: durable framed events, recovery, legacy reader and fault injection.
 - `internal/server`: journal-before-reply orchestration, UDP concurrency and sweeper.
 
-`demo` exercises discover → request → renew → release using multiple UDP exchanges. `fault-demo` tears the final journal frame mid-payload, then reopens the service and reports the exact tail recovery boundary. Those commands are stable validation entry points, not hidden author probes.
+`demo` exercises discover → request → renew → an options generation move → release using multiple UDP exchanges. `fault-demo` tears the final journal frame mid-payload, then reopens the service and reports the exact tail recovery boundary. Those commands are stable validation entry points, not hidden author probes.

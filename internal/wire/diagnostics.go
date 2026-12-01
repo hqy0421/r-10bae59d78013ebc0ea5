@@ -56,11 +56,17 @@ func optionName(code uint16) string {
 		return "relay-hop"
 	case optError:
 		return "error"
+	case optDNSServer:
+		return "dns-server"
+	case optRoute:
+		return "route"
+	case optPoolGeneration:
+		return "pool-generation"
 	default:
 		return fmt.Sprintf("unknown-%d", code)
 	}
 }
-func isKnownOption(code uint16) bool { return code >= optClientID && code <= optError }
+func isKnownOption(code uint16) bool { return code >= optClientID && code <= optPoolGeneration }
 
 // DiagnoseDatagram reports structural facts without accepting the datagram as
 // valid. It is useful for fault reports because it distinguishes header,
@@ -112,6 +118,9 @@ func DiagnoseDatagram(data []byte) DatagramDiagnostic {
 		}
 		if (option.Code == optLeaseSeconds || option.Code == optT1Seconds || option.Code == optT2Seconds) && option.Length != 4 {
 			option.Error = "numeric option is not four bytes"
+		}
+		if option.Code == optPoolGeneration && option.Length != 8 {
+			option.Error = "generation option is not eight bytes"
 		}
 		d.Options = append(d.Options, option)
 		offset += option.Length

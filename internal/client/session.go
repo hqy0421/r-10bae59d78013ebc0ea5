@@ -149,6 +149,13 @@ func (s *Session) Request(leaseSeconds uint32) (wire.Message, error) {
 	return reply, nil
 }
 func (s *Session) Renew(leaseSeconds uint32) (wire.Message, error) {
+	return s.RenewWithGeneration(leaseSeconds, 0)
+}
+
+// RenewWithGeneration extends the lease like Renew, and when poolGeneration
+// is non-zero it asks the server to move the lease to that pool generation,
+// applying the newly published options and the extended lease together.
+func (s *Session) RenewWithGeneration(leaseSeconds uint32, poolGeneration uint64) (wire.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.state != Bound {
@@ -158,6 +165,7 @@ func (s *Session) Renew(leaseSeconds uint32) (wire.Message, error) {
 	m.Requested = s.lease.Assigned
 	m.ServerID = s.lease.ServerID
 	m.LeaseSeconds = leaseSeconds
+	m.PoolGeneration = poolGeneration
 	reply, err := s.transport.Exchange(m)
 	if err != nil {
 		return wire.Message{}, err
@@ -167,6 +175,9 @@ func (s *Session) Renew(leaseSeconds uint32) (wire.Message, error) {
 	}
 	if reply.Type != wire.Ack || reply.Assigned != s.lease.Assigned {
 		return reply, errors.New("client: renewal changed resource")
+	}
+	if poolGeneration != 0 && reply.PoolGeneration != poolGeneration {
+		return reply, fmt.Errorf("client: renewal confirmed pool generation %d, expected %d", reply.PoolGeneration, poolGeneration)
 	}
 	s.lease = reply
 	s.receivedAt = time.Now().UTC()
@@ -212,21 +223,24 @@ func (s *Session) Release() error {
 }
 
 type Snapshot struct {
-	State        State       `json:"state"`
-	Family       wire.Family `json:"family"`
-	ClientID     string      `json:"client_id"`
-	BindingID    string      `json:"binding_id"`
-	Resource     string      `json:"resource,omitempty"`
-	PoolID       string      `json:"pool_id,omitempty"`
-	ServerID     string      `json:"server_id,omitempty"`
-	LeaseSeconds uint32      `json:"lease_seconds,omitempty"`
-	T1Seconds    uint32      `json:"t1_seconds,omitempty"`
-	T2Seconds    uint32      `json:"t2_seconds,omitempty"`
-	ReceivedAt   time.Time   `json:"received_at,omitempty"`
+	State          State        `json:"state"`
+	Family         wire.Family  `json:"family"`
+	ClientID       string       `json:"client_id"`
+	BindingID      string       `json:"binding_id"`
+	Resource       string       `json:"resource,omitempty"`
+	PoolID         string       `json:"pool_id,omitempty"`
+	ServerID       string       `json:"server_id,omitempty"`
+	LeaseSeconds   uint32       `json:"lease_seconds,omitempty"`
+	T1Seconds      uint32       `json:"t1_seconds,omitempty"`
+	T2Seconds      uint32       `json:"t2_seconds,omitempty"`
+	PoolGeneration uint64       `json:"pool_generation,omitempty"`
+	DNSServers     []string     `json:"dns_servers,omitempty"`
+	Routes         []wire.Route `json:"routes,omitempty"`
+	ReceivedAt     time.Time    `json:"received_at,omitempty"`
 }
 
 func (s *Session) Snapshot() Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Snapshot{State: s.state, Family: s.Family, ClientID: s.ClientID, BindingID: s.BindingID, Resource: s.lease.Assigned, PoolID: s.lease.PoolID, ServerID: s.lease.ServerID, LeaseSeconds: s.lease.LeaseSeconds, T1Seconds: s.lease.T1Seconds, T2Seconds: s.lease.T2Seconds, ReceivedAt: s.receivedAt}
+	return Snapshot{State: s.state, Family: s.Family, ClientID: s.ClientID, BindingID: s.BindingID, Resource: s.lease.Assigned, PoolID: s.lease.PoolID, ServerID: s.lease.ServerID, LeaseSeconds: s.lease.LeaseSeconds, T1Seconds: s.lease.T1Seconds, T2Seconds: s.lease.T2Seconds, PoolGeneration: s.lease.PoolGeneration, DNSServers: append([]string(nil), s.lease.DNSServers...), Routes: append([]wire.Route(nil), s.lease.Routes...), ReceivedAt: s.receivedAt}
 }

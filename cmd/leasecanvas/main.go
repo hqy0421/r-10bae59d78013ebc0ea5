@@ -141,6 +141,7 @@ func client(args []string, out, errOut io.Writer) error {
 	token := fs.String("offer-token", "", "offer token")
 	serverID := fs.String("server-id", "", "target server")
 	lease := fs.Uint("lease", 0, "requested lease seconds")
+	poolGeneration := fs.Uint64("pool-generation", 0, "pool generation to move to on renew/rebind")
 	xid := fs.Uint("xid", uint(time.Now().UnixNano()), "transaction id")
 	timeout := fs.Duration("timeout", 2*time.Second, "response timeout")
 	var hops relayFlags
@@ -156,7 +157,7 @@ func client(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return err
 	}
-	m := wire.Message{Type: t, Family: family, TransactionID: uint32(*xid), ClientID: *clientID, BindingID: *binding, Requested: *requested, OfferToken: *token, ServerID: *serverID, LeaseSeconds: uint32(*lease), Relay: hops}
+	m := wire.Message{Type: t, Family: family, TransactionID: uint32(*xid), ClientID: *clientID, BindingID: *binding, Requested: *requested, OfferToken: *token, ServerID: *serverID, LeaseSeconds: uint32(*lease), PoolGeneration: *poolGeneration, Relay: hops}
 	reply, err := exchange(*addr, m, *timeout)
 	if err != nil {
 		return err
@@ -262,7 +263,7 @@ func migrateV1(args []string, out, errOut io.Writer) error {
 }
 
 func demoConfig(root string) server.Config {
-	return server.Config{ServerID: "demo-server", Listen: "127.0.0.1:0", JournalPath: filepath.Join(root, "demo.lcj"), OfferSeconds: 20, SweepMilliseconds: 50, Pools: pools.Config{Generation: 7, Pools: []pools.PoolConfig{{ID: "lab-v4", Family: pools.IPv4, Subnet: "10.44.0.0/24", Start: "10.44.0.10", End: "10.44.0.30", DefaultLease: 120, MinimumLease: 30, MaximumLease: 600}, {ID: "relay-v4", Family: pools.IPv4, Subnet: "10.55.0.0/24", Start: "10.55.0.10", End: "10.55.0.30", RelayCircuit: "rack-7", DefaultLease: 120, MinimumLease: 30, MaximumLease: 600}, {ID: "lab-v6", Family: pools.IPv6Prefix, Subnet: "2001:db8:4400::/48", DelegatedBits: 56, DefaultLease: 240, MinimumLease: 60, MaximumLease: 1200}}}}
+	return server.Config{ServerID: "demo-server", Listen: "127.0.0.1:0", JournalPath: filepath.Join(root, "demo.lcj"), OfferSeconds: 20, SweepMilliseconds: 50, Pools: pools.Config{Generation: 7, Pools: []pools.PoolConfig{{ID: "lab-v4", Family: pools.IPv4, Subnet: "10.44.0.0/24", Start: "10.44.0.10", End: "10.44.0.30", DefaultLease: 120, MinimumLease: 30, MaximumLease: 600, Options: &pools.Options{DNSServers: []string{"10.44.0.2"}, Routes: []pools.Route{{Prefix: "0.0.0.0/0", Via: "10.44.0.1"}}}}, {ID: "relay-v4", Family: pools.IPv4, Subnet: "10.55.0.0/24", Start: "10.55.0.10", End: "10.55.0.30", RelayCircuit: "rack-7", DefaultLease: 120, MinimumLease: 30, MaximumLease: 600}, {ID: "lab-v6", Family: pools.IPv6Prefix, Subnet: "2001:db8:4400::/48", DelegatedBits: 56, DefaultLease: 240, MinimumLease: 60, MaximumLease: 1200}}}}
 }
 
 func demo(args []string, out, errOut io.Writer) error {
@@ -316,6 +317,7 @@ func demo(args []string, out, errOut io.Writer) error {
 	trace = append(trace, ack)
 	renewMsg := discover
 	renewMsg.Type = wire.Renew
+	renewMsg.TransactionID = 1002
 	renewMsg.Requested = ack.Assigned
 	renewMsg.ServerID = ack.ServerID
 	renewMsg.LeaseSeconds = 180
@@ -324,6 +326,17 @@ func demo(args []string, out, errOut io.Writer) error {
 		return err
 	}
 	trace = append(trace, renewAck)
+	if err := svc.PublishPoolOptions(8, map[string]pools.Options{"lab-v4": {DNSServers: []string{"10.44.0.2", "10.44.0.3"}, Routes: []pools.Route{{Prefix: "0.0.0.0/0", Via: "10.44.0.254"}}}}); err != nil {
+		return err
+	}
+	movedRenew := renewMsg
+	movedRenew.TransactionID = 1003
+	movedRenew.PoolGeneration = 8
+	movedAck, err := exchange(addr, movedRenew, time.Second)
+	if err != nil {
+		return err
+	}
+	trace = append(trace, movedAck)
 	release := discover
 	release.Type = wire.Release
 	release.Requested = renewAck.Assigned
